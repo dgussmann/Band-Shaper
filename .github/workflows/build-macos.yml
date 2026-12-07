@@ -1,0 +1,63 @@
+name: Build macOS (Apple Silicon)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBS_BUILD_TESTS=ON
+
+      - name: Build plugin (VST3, AU) and self-test
+        run: cmake --build build --config Release -j 4
+
+      - name: Run self-test
+        run: ./build/BandShaperTests
+
+      - name: Sign (ad-hoc) and package
+        run: |
+          DIST="dist/Band Shaper"
+          mkdir -p "$DIST"
+          ART="build/BandShaper_artefacts/Release"
+          cp -R "$ART"/VST3/*.vst3 "$DIST/"
+          cp -R "$ART"/AU/*.component "$DIST/"
+          for b in "$DIST"/*.vst3 "$DIST"/*.component; do codesign --force --deep --sign - "$b"; done
+          cp packaging/Install.command packaging/HOW-TO-INSTALL.txt "$DIST/"
+          chmod +x "$DIST/Install.command"
+          file "$DIST/Band Shaper.vst3/Contents/MacOS/Band Shaper"
+          (cd dist && ditto -c -k --keepParent "Band Shaper" "Band-Shaper-macOS-arm64.zip")
+
+      - name: Validate Audio Unit
+        continue-on-error: true
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "dist/Band Shaper"/*.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Bsh1 Dgsm | tail -3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Band-Shaper-macOS-arm64
+          path: dist/Band-Shaper-macOS-arm64.zip
+          retention-days: 90
+
+      - name: Publish as the "latest" release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest dist/Band-Shaper-macOS-arm64.zip \
+            --title "Band Shaper (latest build)" \
+            --notes "Apple Silicon build of commit ${GITHUB_SHA::7}." --target "$GITHUB_SHA"
